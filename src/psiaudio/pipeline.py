@@ -1149,7 +1149,10 @@ def downsample(q, target):
             y_remainder = None
 
         result = y[..., ::q]
-        if len(result):
+        # Check the sample axis, not len(): for 2D (channel, time) data,
+        # len() is the number of channels, so an empty block (e.g., a short
+        # read that left fewer than q samples) would otherwise be passed on.
+        if result.shape[-1]:
             target(result)
 
 

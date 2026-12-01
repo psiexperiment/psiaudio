@@ -586,8 +586,45 @@ def test_derivative(fs, data_fixture, request):
     assert_pipeline_data_equal(actual, expected)
 
 
+@pytest.mark.parametrize('data_fixture', ['data1d', 'data2d'])
+@pytest.mark.parametrize('cb_name', ['downsample', 'decimate'])
+def test_downsample_short_block(fs, data_fixture, cb_name, request):
+    # A block with fewer than q samples (e.g., a short NI-DAQ read) produces
+    # no output, and must not be passed on as an empty array. For 2D data
+    # `len()` counts channels, not samples, so it can't be used to detect
+    # this.
+    data = request.getfixturevalue(data_fixture)
+    q = 50
+    result = []
+    cr = getattr(pipeline, cb_name)(q, result.append)
+    cr.send(data[..., :q - 1])
+    assert result == []
+    cr.send(data[..., q - 1:q + 9])
+    assert len(result) == 1
+    assert result[0].shape[-1] == 1
+
+
+@pytest.mark.parametrize('data_fixture', ['data1d', 'data2d'])
+@pytest.mark.parametrize('cb_name', ['downsample', 'decimate'])
+def test_downsample(fs, data_fixture, cb_name, request):
+    # Chunks of 10-100 samples with q = 50 mean many blocks yield no output.
+    data = request.getfixturevalue(data_fixture)
+    q = 50
+    cb = partial(getattr(pipeline, cb_name), q)
+    actual = feed_pipeline(cb, data)
+    for a in actual:
+        assert a.shape[-1] > 0
+        assert a.shape[:-1] == data.shape[:-1]
+
+    n = (data.shape[-1] // q) * q
+    actual = np.concatenate([np.asarray(a) for a in actual], axis=-1)
+    if cb_name == 'downsample':
+        np.testing.assert_array_equal(actual, data[..., :n:q])
+    else:
+        assert actual.shape[-1] == n // q
+
+
 # TODO TEST:
 # * mc_select
 # * accumulate
-# * downsample, decimate, discard, threshold, capture, delay, events_to_info,
-# average
+# * discard, threshold, capture, delay, events_to_info, average
