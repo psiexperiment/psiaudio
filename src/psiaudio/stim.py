@@ -1,6 +1,7 @@
 import logging
 log = logging.getLogger(__name__)
 
+import copy
 from functools import partial, wraps
 import itertools
 from pathlib import Path
@@ -1897,6 +1898,136 @@ class WavSequenceFactory(ContinuousWaveform):
 def wavs_from_path(fs, path, *args, **kwargs):
     return [WavFileFactory(fs, filename, *args, **kwargs) \
             for filename in Path(path).glob('*.wav')]
+
+
+class PreparedWavFileFactory(Waveform):
+    '''
+    Plays a wav file from its prepared (pre-resampled) copy.
+
+    For long files (e.g., an hour of speech) that would be slow to resample,
+    and too large to hold as float64, when the experiment starts. The file
+    must first be prepared for `fs` (see `psiaudio.wav_cache`, usually through
+    the ``psiaudio-prepare-wavs`` command); if it has not been, or has changed
+    since, `psiaudio.wav_cache.WavCacheError` is raised.
+
+    The samples stay as prepared (float32, unscaled) and are scaled as they
+    are played, so copies of the factory (e.g., one per trial in a queue, or
+    one per polarity) share them instead of each holding its own.
+
+    Parameters
+    ----------
+    fs : float
+        Sampling rate of the output.
+    filename : {str, Path}
+        Wav file.
+    level : {None, float}
+        Level to present the file at. With RMS normalization, dB SPL RMS; with
+        `'pe'`, dB peSPL (see `load_wav`). Ignored without a calibration.
+    calibration : {None, Calibration}
+        Used to scale the waveform to `level` (at 1 kHz, as `load_wav` does).
+    normalization : {None, 'pe', 'rms', 'rms_active'}
+        What is set to `level`: the peak (`'pe'`), the RMS over the whole file
+        (`'rms'`) or over its active (non-silent) frames only
+        (`'rms_active'`, see `psiaudio.wav_cache.active_stats`). If None, the
+        file is played as is (full scale is 1).
+    reference_rms : {None, float}
+        RMS to normalize by in place of the file's own (e.g., the RMS of the
+        whole corpus, see `psiaudio.wav_cache.pooled_rms`, so that files keep
+        their level relative to one another). Only for RMS normalization.
+    polarity : {1, -1}
+        Polarity of the waveform.
+    preload : bool
+        If True, read the samples into memory up front. Otherwise they are
+        memory-mapped and read as they are played.
+    '''
+
+    def __init__(self, fs, filename, level=None, calibration=None,
+                 normalization='rms', reference_rms=None, polarity=1,
+                 preload=False):
+        from . import wav_cache
+        if polarity not in (1, -1):
+            raise ValueError(f'Polarity must be 1 or -1. Got {polarity}.')
+        if normalization not in (None, 'pe', 'rms', 'rms_active'):
+            raise ValueError(f'Unrecognized normalization: {normalization}')
+        if reference_rms is not None and normalization not in \
+                ('rms', 'rms_active'):
+            raise ValueError('reference_rms requires RMS normalization')
+
+        self.fs = fs
+        self.filename = Path(filename)
+        self.level = level
+        self.calibration = calibration
+        self.normalization = normalization
+        self.reference_rms = reference_rms
+        self.polarity = polarity
+        self.preload = preload
+        self.samples, self.info = wav_cache.load_prepared(filename, fs,
+                                                          preload)
+
+        if normalization is None:
+            reference = 1
+        elif normalization == 'pe':
+            reference = self.info['peak']
+        elif reference_rms is not None:
+            reference = reference_rms
+        else:
+            reference = wav_cache.file_rms(self.info,
+                                           normalization == 'rms_active')
+        if reference == 0:
+            raise ValueError(f'Cannot normalize {filename}: it is silent')
+        #: What the samples are divided by (peak or RMS) before scaling.
+        self.reference = reference
+
+        sf = 1 if calibration is None else calibration.get_sf(1e3, level)
+        #: Factor the prepared samples are multiplied by as they are played.
+        self.scale_factor = polarity * sf / reference
+        self.reset()
+
+    def __deepcopy__(self, memo):
+        # The samples never change, so copies share them (a memory-mapped or
+        # preloaded hour of audio is over a gigabyte).
+        new = copy.copy(self)
+        new.reset()
+        return new
+
+    def with_polarity(self, polarity):
+        '''
+        Copy of the factory in `polarity` (1 or -1), sharing the samples.
+        '''
+        if polarity not in (1, -1):
+            raise ValueError(f'Polarity must be 1 or -1. Got {polarity}.')
+        new = copy.deepcopy(self)
+        new.scale_factor = self.scale_factor * polarity / self.polarity
+        new.polarity = polarity
+        return new
+
+    def reset(self):
+        self.offset = 0
+
+    def next(self, samples):
+        samples = int(samples)
+        result = np.zeros(samples)
+        segment = self.samples[self.offset:self.offset + samples]
+        result[:len(segment)] = segment
+        result *= self.scale_factor
+        self.offset += samples
+        return result
+
+    def n_samples(self):
+        return self.info['n_samples']
+
+    def n_samples_remaining(self):
+        return max(0, self.n_samples() - self.offset)
+
+    def get_duration(self):
+        return self.n_samples() / self.fs
+
+    def is_complete(self):
+        return self.offset >= self.n_samples()
+
+    def max_amplitude(self):
+        # From the sidecar, so the samples need not be read.
+        return self.info['peak'] * abs(self.scale_factor)
 
 
 ################################################################################

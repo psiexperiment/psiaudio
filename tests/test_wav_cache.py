@@ -209,6 +209,13 @@ def test_prepare_flac_refuses_stereo(tmp_path):
         wav_cache.prepare_wav(filename, 1000)
 
 
+def test_flac_in_factory(tmp_path):
+    filename = write_flac(tmp_path / 'a.flac', np.full(1000, 0.25), 1000)
+    wav_cache.prepare_wav(filename, 1000)
+    factory = stim.PreparedWavFileFactory(1000, filename, normalization=None)
+    assert_allclose(factory.next(1000), 0.25, atol=1e-4)
+
+
 def test_expand_paths_finds_flac(tmp_path):
     write_wav(tmp_path / 'a.wav', np.zeros(10, np.float32), 1000)
     write_flac(tmp_path / 'b.FLAC', np.zeros(10), 1000)
@@ -244,3 +251,139 @@ def test_main(speech_like, capsys):
     wav_cache.main(['--fs', '16000', str(filename.parent)])
     assert 'speech.wav' in capsys.readouterr().out
     wav_cache.load_prepared(filename, 16000)
+
+
+################################################################################
+# PreparedWavFileFactory
+################################################################################
+def test_prepared_factory_scaling(speech_like):
+    filename, x, fs = speech_like
+    wav_cache.prepare_wav(filename, fs)
+    cal = calibration.FlatCalibration.unity()
+    rms = util.rms(x.astype(np.float64))
+    level = 6
+
+    factory = stim.PreparedWavFileFactory(fs, filename, level, cal, 'rms')
+    w = factory.get_samples_remaining()
+    assert w.dtype == np.float64
+    assert util.rms(w) == pytest.approx(util.dbi(level), rel=1e-5)
+    assert_allclose(w, x / rms * util.dbi(level), rtol=1e-5, atol=1e-7)
+
+    inverted = stim.PreparedWavFileFactory(fs, filename, level, cal, 'rms',
+                                           polarity=-1)
+    assert_allclose(inverted.get_samples_remaining(), -w)
+
+    pe = stim.PreparedWavFileFactory(fs, filename, level, cal, 'pe')
+    assert np.abs(pe.get_samples_remaining()).max() == \
+        pytest.approx(util.dbi(level), rel=1e-5)
+
+    raw = stim.PreparedWavFileFactory(fs, filename, normalization=None)
+    assert_allclose(raw.get_samples_remaining(), x, atol=1e-7)
+
+
+def test_prepared_factory_matches_load_wav(speech_like):
+    # Same samples as the existing (whole-file) path when no resampling is
+    # needed.
+    filename, x, fs = speech_like
+    wav_cache.prepare_wav(filename, fs)
+    cal = calibration.FlatCalibration.unity()
+    expected = stim.load_wav(fs, filename, 10, cal, 'rms',
+                             legacy_scaling=False)
+    factory = stim.PreparedWavFileFactory(fs, filename, 10, cal, 'rms')
+    assert_allclose(factory.get_samples_remaining(), expected, rtol=1e-5)
+
+
+def test_prepared_factory_reference_rms(speech_like):
+    filename, x, fs = speech_like
+    wav_cache.prepare_wav(filename, fs)
+    factory = stim.PreparedWavFileFactory(fs, filename, normalization='rms',
+                                          reference_rms=0.5)
+    assert factory.reference == 0.5
+    assert_allclose(factory.get_samples_remaining(), x / 0.5, atol=1e-6)
+    active = stim.PreparedWavFileFactory(fs, filename,
+                                         normalization='rms_active')
+    assert active.reference > \
+        stim.PreparedWavFileFactory(fs, filename).reference
+    with pytest.raises(ValueError, match='requires RMS'):
+        stim.PreparedWavFileFactory(fs, filename, normalization='pe',
+                                    reference_rms=0.5)
+
+
+def test_prepared_factory_streams_in_blocks(speech_like):
+    filename, x, fs = speech_like
+    wav_cache.prepare_wav(filename, fs)
+    factory = stim.PreparedWavFileFactory(fs, filename, normalization=None)
+    assert factory.n_samples() == len(x)
+    assert factory.get_duration() == pytest.approx(1)
+    blocks = [factory.next(3000) for _ in range(3)]
+    assert factory.is_complete()
+    assert factory.n_samples_remaining() == 0
+    w = np.concatenate(blocks)
+    assert_allclose(w[:len(x)], x, atol=1e-7)
+    assert np.all(w[len(x):] == 0)
+    factory.reset()
+    assert factory.n_samples_remaining() == len(x)
+
+
+def test_prepared_factory_max_amplitude(speech_like):
+    filename, x, fs = speech_like
+    wav_cache.prepare_wav(filename, fs)
+    factory = stim.PreparedWavFileFactory(fs, filename, normalization='rms',
+                                          polarity=-1)
+    w = factory.get_samples_remaining()
+    assert factory.max_amplitude() == pytest.approx(np.abs(w).max(),
+                                                    rel=1e-6)
+
+
+def test_prepared_factory_copies_share_samples(speech_like):
+    filename, x, fs = speech_like
+    wav_cache.prepare_wav(filename, fs)
+    for preload in (False, True):
+        factory = stim.PreparedWavFileFactory(fs, filename, preload=preload)
+        factory.next(100)
+        clone = copy.deepcopy(factory)
+        assert clone.samples is factory.samples
+        assert clone.offset == 0 and factory.offset == 100
+
+
+def test_prepared_factory_in_queue(speech_like):
+    # The queue deep-copies each source; trials must still play in full.
+    filename, x, fs = speech_like
+    wav_cache.prepare_wav(filename, fs)
+    factory = stim.PreparedWavFileFactory(fs, filename, normalization=None)
+    queue = FIFOSignalQueue(fs)
+    queue.append(factory, 2, delays=0.5)
+    w = queue.pop_buffer(len(x) * 3 + fs)
+    assert_allclose(w[:len(x)], x, atol=1e-7)
+    s = len(x) + fs // 2
+    assert_allclose(w[s:s + len(x)], x, atol=1e-7)
+
+
+def test_prepared_factory_requires_prepared_copy(speech_like):
+    filename, x, fs = speech_like
+    with pytest.raises(wav_cache.WavCacheError, match='prepare-wavs'):
+        stim.PreparedWavFileFactory(fs, filename)
+
+
+def test_prepared_factory_with_polarity(speech_like):
+    filename, x, fs = speech_like
+    wav_cache.prepare_wav(filename, fs)
+    factory = stim.PreparedWavFileFactory(fs, filename)
+    inverted = factory.with_polarity(-1)
+    assert inverted.samples is factory.samples
+    assert inverted.polarity == -1 and factory.polarity == 1
+    assert_allclose(inverted.get_samples_remaining(),
+                     -factory.get_samples_remaining())
+    assert factory.with_polarity(1).scale_factor == factory.scale_factor
+    assert inverted.with_polarity(1).scale_factor == factory.scale_factor
+    with pytest.raises(ValueError):
+        factory.with_polarity(0)
+
+
+def test_source_info(tmp_path):
+    wav = write_wav(tmp_path / 'a.wav', np.zeros((300, 2), np.int16), 1000)
+    assert wav_cache.source_info(wav) == {
+        'fs': 1000.0, 'n_samples': 300, 'n_channels': 2, 'duration': 0.3}
+    flac = write_flac(tmp_path / 'a.flac', np.zeros(16000), 8000)
+    assert wav_cache.source_info(flac) == {
+        'fs': 8000.0, 'n_samples': 16000, 'n_channels': 1, 'duration': 2.0}
