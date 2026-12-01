@@ -16,9 +16,13 @@ dependencies = [
 	"numpy",
 	"scipy",
 	"pandas",
+	"soundfile",
 	"matplotlib",
 ]
 dynamic = ["version"]
+
+[project.scripts]
+psiaudio-prepare-wavs = "psiaudio.wav_cache:main"
 
 [project.optional-dependencies]
 examples = ["sounddevice"]
