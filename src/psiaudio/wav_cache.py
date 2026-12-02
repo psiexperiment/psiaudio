@@ -280,13 +280,17 @@ def active_stats(x, fs, frame_duration=DEFAULT_FRAME_DURATION,
     '''
     frame_samples = max(1, int(round(frame_duration * fs)))
     ss = _frame_levels(x, frame_samples)
-    if ss.size == 0:
+    if not ss.any():
+        # No frames, or digital silence
         return 0.0, 0
     with np.errstate(divide='ignore'):
         level = 10 * np.log10(ss / frame_samples)
-    reference = np.percentile(level, ACTIVE_REFERENCE_PERCENTILE)
+    # Silent frames are -inf dB. If the percentile falls among them,
+    # interpolating gives -inf - -inf = nan (or -inf).
+    with np.errstate(invalid='ignore'):
+        reference = np.percentile(level, ACTIVE_REFERENCE_PERCENTILE)
     if not np.isfinite(reference):
-        # Digital silence.
+        # Nearly all digital silence
         return 0.0, 0
     active = level >= reference + threshold
     return float(ss[active].sum()), int(active.sum() * frame_samples)

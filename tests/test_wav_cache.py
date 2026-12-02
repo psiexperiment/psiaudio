@@ -93,8 +93,17 @@ def test_active_stats_threshold():
     assert n == 100 and sum_sq == pytest.approx(100)
 
 
+@pytest.mark.filterwarnings('error::RuntimeWarning')
 def test_active_stats_of_silence():
     assert wav_cache.active_stats(np.zeros(1000), 1000) == (0.0, 0)
+
+
+@pytest.mark.filterwarnings('error::RuntimeWarning')
+def test_active_stats_of_near_silence():
+    # The 99th percentile falls among the silent (-inf dB) frames.
+    x = np.zeros(100000)
+    x[:20] = 1
+    assert wav_cache.active_stats(x, 1000) == (0.0, 0)
 
 
 def test_pooled_rms(tmp_path):
