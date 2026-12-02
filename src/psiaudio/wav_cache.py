@@ -11,9 +11,13 @@ size in memory. Instead, `prepare_wav` resamples it once, ahead of time
 * a JSON sidecar with what is needed at playback without reading the
   samples: the source file's size, modification time and SHA-256, the
   number of samples, the peak and the sums needed for whole-file and
-  active-only (silence excluded) RMS. The sums, rather than the RMS, are
-  saved so the RMS of several files pooled together (e.g., a whole corpus)
-  can be computed from the sidecars (see `pooled_rms`).
+  active-only (silence excluded) RMS, and the power in fractional-octave
+  bands (see `psiaudio.util.band_power`), for weighting the calibration by
+  the file's spectrum when setting its level. Sums, rather than the RMS or a
+  normalized spectrum, are saved so those of several files pooled together
+  (e.g., a whole corpus) can be computed from the sidecars (see `pooled_rms`
+  and `pooled_spectrum`). Sidecars written before the spectrum was added get
+  it the first time they are read (`load_prepared_info`).
 
 Both go in a ``.psiaudio-cache`` folder next to the wav file, named after the
 file and the sampling rate, so one wav file can be prepared for several
@@ -33,6 +37,7 @@ import datetime as dt
 from fractions import Fraction
 import hashlib
 import json
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -58,6 +63,11 @@ CACHE_VERSION = 1
 DEFAULT_FRAME_DURATION = 20e-3
 DEFAULT_SILENCE_THRESHOLD = -40
 ACTIVE_REFERENCE_PERCENTILE = 99
+
+#: Settings of the spectrum saved in the sidecar (see
+#: `psiaudio.util.band_power`).
+SPECTRUM_BANDS_PER_OCTAVE = 12
+SPECTRUM_F_MIN = 50
 
 COMMAND = 'psiaudio-prepare-wavs'
 
@@ -179,6 +189,65 @@ def resample_chunked(x, fs_in, fs_out, write, chunk_samples=2**22):
     return n_out
 
 
+def spectrum_stats(x, fs):
+    '''
+    Power of `x` in the bands saved in the sidecar (see
+    `psiaudio.util.band_power`).
+    '''
+    from . import util
+    frequency, power = util.band_power(
+        x, fs, bands_per_octave=SPECTRUM_BANDS_PER_OCTAVE,
+        f_min=SPECTRUM_F_MIN)
+    return {
+        'bands_per_octave': SPECTRUM_BANDS_PER_OCTAVE,
+        'f_min': SPECTRUM_F_MIN,
+        'frequency': frequency.tolist(),
+        'power': power.tolist(),
+    }
+
+
+def _add_spectrum(filename, fs, info):
+    '''
+    Add the spectrum to a sidecar written before it was saved (computed from
+    the prepared samples) and save it. Returns the updated sidecar.
+    '''
+    if 'spectrum' in info:
+        return info
+    npy_path, json_path = cache_paths(filename, fs)
+    log.info('Adding the spectrum to the prepared copy of %s', filename)
+    samples = np.load(npy_path, mmap_mode='r')
+    try:
+        info = {**info, 'spectrum': spectrum_stats(samples, fs)}
+    finally:
+        # Unmap now: Windows won't let a mapped file be replaced or deleted.
+        del samples
+    try:
+        _write_json(json_path, info)
+    except OSError as e:
+        log.warning('Could not save the spectrum to %s: %s', json_path, e)
+    return info
+
+
+def _write_json(path, info):
+    '''
+    Write the sidecar `info` to `path` atomically: to a uniquely named
+    temporary file next to it, then moved into place, so that a reader (e.g.,
+    another process loading the same file) never sees it half written.
+    '''
+    fh = tempfile.NamedTemporaryFile('w', dir=path.parent,
+                                     prefix=path.name + '.',
+                                     suffix='.partial', delete=False,
+                                     encoding='utf-8')
+    tmp = Path(fh.name)
+    try:
+        with fh:
+            json.dump(info, fh, indent=2)
+        tmp.replace(path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def _frame_levels(x, frame_samples, block_frames=4096):
     '''
     Sum of squares of each whole frame of `x` (a trailing partial frame is
@@ -266,23 +335,34 @@ def _open_source(filename):
         Has `shape` and returns float samples (full scale -1 to 1) when
         sliced. Has a `close` method.
     '''
-    from .stim import wav_to_float
     if Path(filename).suffix.lower() == '.flac':
         reader = _FlacReader(filename)
-        return reader.fs, reader.channels, reader
+    else:
+        reader = _WavReader(filename)
+    return reader.fs, reader.channels, reader
 
-    fs, x = wavfile.read(filename, mmap=True)
 
-    # Convert from the file's format a block at a time.
-    class Converted:
-        shape = x.shape[:1]
-        def __getitem__(self, s):
-            return wav_to_float(x[s], legacy_scaling=False)
-        def close(self):
-            pass
+class _WavReader:
+    '''
+    Float samples of a wav file, converted from the file's format a block at
+    a time as it is sliced. The file is memory-mapped until `close` is called.
+    '''
 
-    n_channels = 1 if x.ndim == 1 else x.shape[1]
-    return fs, n_channels, Converted()
+    def __init__(self, filename):
+        self.fs, self._x = wavfile.read(filename, mmap=True)
+        self.channels = 1 if self._x.ndim == 1 else self._x.shape[1]
+        self.shape = self._x.shape[:1]
+
+    def __getitem__(self, s):
+        from .stim import wav_to_float
+        # wav_to_float returns a copy, so no view of the map outlives close.
+        return wav_to_float(self._x[s], legacy_scaling=False)
+
+    def close(self):
+        # Drop the only reference to the memory map so it is unmapped now.
+        # Windows won't let a mapped file be overwritten, renamed or deleted
+        # (e.g., when the source is edited after it was prepared).
+        self._x = None
 
 
 def source_info(filename):
@@ -378,6 +458,7 @@ def prepare_wav(filename, fs, frame_duration=DEFAULT_FRAME_DURATION,
     out.flush()
     active_sum_sq, active_n = active_stats(out, fs, frame_duration,
                                            silence_threshold)
+    spectrum = spectrum_stats(out, fs)
     del out
 
     info = {
@@ -400,10 +481,11 @@ def prepare_wav(filename, fs, frame_duration=DEFAULT_FRAME_DURATION,
             'sum_sq': active_sum_sq,
             'n': active_n,
         },
+        'spectrum': spectrum,
         'created': dt.datetime.now().isoformat(),
     }
     tmp_path.replace(npy_path)
-    json_path.write_text(json.dumps(info, indent=2))
+    _write_json(json_path, info)
     return info
 
 
@@ -445,7 +527,7 @@ def load_prepared_info(filename, fs, check_sha256=True):
                                 f'prepared. {fix}')
         log.info('%s has a new modification time but the same content as '
                  'when it was prepared', filename)
-    return info
+    return _add_spectrum(filename, fs, info)
 
 
 def load_prepared(filename, fs, preload=False):
@@ -508,6 +590,32 @@ def pooled_rms(infos, active=False):
     if n == 0 or sum_sq == 0:
         raise WavCacheError('Cannot normalize by RMS: the files are silent')
     return float(np.sqrt(sum_sq / n))
+
+
+def file_spectrum(info):
+    '''
+    Power spectrum of a prepared file from its sidecar, as (frequency,
+    power) arrays (see `spectrum_stats`).
+    '''
+    return pooled_spectrum([info])
+
+
+def pooled_spectrum(infos):
+    '''
+    Power spectrum of several prepared files pooled together (as if
+    concatenated), from their sidecars, as (frequency, power) arrays.
+
+    The files must have been prepared for the same sampling rate (so their
+    bands are the same).
+    '''
+    frequencies = {tuple(i['spectrum']['frequency']) for i in infos}
+    if len(frequencies) > 1:
+        names = ', '.join(i['source']['name'] for i in infos)
+        raise WavCacheError('The spectra of the files are in different bands '
+                            f'(prepared for different rates?): {names}')
+    frequency = np.array(infos[0]['spectrum']['frequency'])
+    power = np.sum([i['spectrum']['power'] for i in infos], axis=0)
+    return frequency, power
 
 
 def expand_paths(paths, filename_column='filename'):

@@ -555,6 +555,102 @@ def band_to_spectrum_level(band_db, n):
     return band_db - 10 * np.log10(n)
 
 
+def band_edges(fs, bands_per_octave=12, f_min=50):
+    '''
+    Edges (Hz) of the bands used by `band_power`: one band from 0 to `f_min`,
+    then fractional-octave bands up to the Nyquist frequency (the last one
+    cut off there).
+    '''
+    if fs / 2 <= f_min:
+        return np.array([0, fs / 2])
+    n = int(np.floor(bands_per_octave * np.log2(fs / 2 / f_min) + 1e-9))
+    edges = f_min * 2.0 ** (np.arange(n + 1) / bands_per_octave)
+    if edges[-1] < fs / 2:
+        edges = np.r_[edges, fs / 2]
+    return np.r_[0, edges]
+
+
+def band_power(x, fs, bands_per_octave=12, f_min=50, resolution=10,
+               block_segments=256):
+    '''
+    Power of `x` in fractional-octave bands.
+
+    For weighting a frequency-dependent calibration by the spectrum of a
+    sound (see `psiaudio.calibration.BaseCalibration.get_spectrum_sf`).
+    Welch's method (Hann window, 50% overlap) at about `resolution` Hz,
+    summed into bands (see `band_edges`). `x` is read a block of segments at
+    a time, so it can be a memory-mapped array too large to hold in memory.
+
+    Each frequency bin goes to the band it falls in. Where the bands are
+    narrower than the bins (below about ``resolution * bands_per_octave /
+    0.7`` Hz, e.g., 170 Hz with the defaults), some bands get no bin and the
+    others one each, so the spectrum there is only as fine as `resolution`
+    (and Hann leakage spreads a tone over about two bins either side). The
+    band centers stay within a bin of the power they hold, which is what
+    weighting a calibration needs.
+
+    Parameters
+    ----------
+    x : array-like
+        Samples (1D, sliceable).
+    fs : float
+        Sampling rate of `x`.
+    bands_per_octave : int
+        Bands per octave above `f_min`.
+    f_min : float
+        Lower edge (Hz) of the lowest fractional-octave band. Power below it
+        is lumped into one band.
+    resolution : float
+        Frequency resolution (Hz) of the spectrum summed into the bands (the
+        segment length is the next power of 2, or all of `x` if shorter).
+    block_segments : int
+        Number of segments read at once.
+
+    Returns
+    -------
+    frequency : array
+        Center of each band (Hz): the geometric mean of its edges (for the
+        lowest band, of ``f_min / 2`` and `f_min`).
+    power : array
+        Power in each band, scaled so the bands sum to the sum of squares of
+        `x` (so the power of several sounds pooled together is the sum of
+        theirs).
+    '''
+    n = x.shape[-1]
+    if n == 0:
+        raise ValueError('Cannot compute the spectrum of an empty signal')
+    nperseg = min(n, int(2 ** np.ceil(np.log2(fs / resolution))))
+    hop = max(1, nperseg // 2)
+    window = signal.windows.hann(nperseg, sym=False) if nperseg > 2 \
+        else np.ones(nperseg)
+    starts = np.arange(0, n - nperseg + 1, hop)
+    spectrum = np.zeros(nperseg // 2 + 1)
+    for i in range(0, len(starts), block_segments):
+        s = starts[i:i + block_segments]
+        block = np.asarray(x[s[0]:s[-1] + nperseg], dtype=np.float64)
+        segments = np.lib.stride_tricks.sliding_window_view(block, nperseg)
+        segments = segments[::hop][:len(s)]
+        spectrum += (np.abs(np.fft.rfft(segments * window, axis=-1)) ** 2) \
+            .sum(axis=0)
+
+    sum_sq = 0.0
+    for i in range(0, n, 2 ** 22):
+        sum_sq += float(np.sum(np.asarray(x[i:i + 2 ** 22],
+                                          dtype=np.float64) ** 2))
+
+    edges = band_edges(fs, bands_per_octave, f_min)
+    frequency = np.fft.rfftfreq(nperseg, 1 / fs)
+    band = np.clip(np.searchsorted(edges, frequency, side='right') - 1, 0,
+                   len(edges) - 2)
+    power = np.bincount(band, weights=spectrum, minlength=len(edges) - 1)
+    total = power.sum()
+    if total > 0:
+        power *= sum_sq / total
+    lower = np.r_[f_min / 2, edges[1:-1]]
+    centers = np.sqrt(lower * edges[1:])
+    return centers, power
+
+
 def rms(s, detrend=False, axis=-1):
     if detrend:
         s = signal.detrend(s, axis=axis)

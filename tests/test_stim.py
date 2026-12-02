@@ -808,3 +808,59 @@ def test_load_wav_peak_equivalent_level(tmp_path):
                         normalization='pe', legacy_scaling=False)
     expected_peak = np.abs(tone.next(fs)).max()
     assert np.abs(wav).max() == pytest.approx(expected_peak, rel=1e-4)
+
+
+def test_load_wav_rms_level_weights_calibration_by_spectrum(tmp_path):
+    # A 300 Hz tone through an output 10 dB more sensitive at 300 Hz than at
+    # 1 kHz. Without legacy scaling, the RMS is set from the calibration at
+    # the tone's frequency (where its power is), not at 1 kHz.
+    fs = 8000
+    t = np.arange(fs) / fs
+    samples = (0.3 * np.sin(2 * np.pi * 300 * t)).astype(np.float32)
+    filename = write_wav(tmp_path, 'tone300.wav', samples, fs)
+    cal = calibration.InterpCalibration.from_spl([100, 300, 1e3, 4e3],
+                                                 [110, 110, 100, 100])
+    corrected = stim.load_wav(fs, filename, 80, cal, 'rms',
+                              legacy_scaling=False)
+    # Leakage of the band analysis puts a little power at nearby
+    # frequencies, where the calibration differs.
+    assert util.rms(corrected) == pytest.approx(cal.get_sf(300, 80),
+                                                rel=0.02)
+    # Legacy scaling, or a calibration frequency, keeps the old level.
+    legacy = stim.load_wav(fs, filename, 80, cal, 'rms')
+    assert util.rms(legacy) == pytest.approx(cal.get_sf(1e3, 80), rel=1e-4)
+    at_1k = stim.load_wav(fs, filename, 80, cal, 'rms', legacy_scaling=False,
+                          calibration_frequency=1e3)
+    assert util.rms(at_1k) == pytest.approx(cal.get_sf(1e3, 80), rel=1e-4)
+    # Peak-equivalent levels are defined by a tone, so they keep using 1 kHz.
+    pe = stim.load_wav(fs, filename, 80, cal, 'pe', legacy_scaling=False)
+    assert np.abs(pe).max() == pytest.approx(cal.get_sf(1e3, 80), rel=1e-4)
+
+
+def test_wav_factories_pass_calibration_frequency(tmp_path):
+    fs = 8000
+    t = np.arange(fs) / fs
+    samples = (0.3 * np.sin(2 * np.pi * 300 * t)).astype(np.float32)
+    write_wav(tmp_path, 'tone300.wav', samples, fs)
+    cal = calibration.InterpCalibration.from_spl([100, 300, 1e3, 4e3],
+                                                 [110, 110, 100, 100])
+    kw = dict(level=80, calibration=cal, normalization='rms',
+              legacy_scaling=False, calibration_frequency=1e3)
+    factory = stim.WavFileFactory(fs, tmp_path / 'tone300.wav', **kw)
+    sequence = stim.WavSequenceFactory(fs, tmp_path, **kw)
+    expected = cal.get_sf(1e3, 80) * np.sqrt(2)
+    assert factory.max_amplitude() == pytest.approx(expected, rel=1e-3)
+    assert sequence.max_amplitude() == pytest.approx(expected, rel=1e-3)
+
+
+def test_load_wav_point_calibration_needs_frequency(tmp_path):
+    fs = 8000
+    t = np.arange(fs) / fs
+    samples = (0.3 * np.sin(2 * np.pi * 300 * t)).astype(np.float32)
+    filename = write_wav(tmp_path, 'tone300.wav', samples, fs)
+    cal = calibration.PointCalibration([1e3], [100], reference='SPL')
+    with pytest.raises(calibration.CalibrationError):
+        stim.load_wav(fs, filename, 80, cal, 'rms', legacy_scaling=False)
+    wav = stim.load_wav(fs, filename, 80, cal, 'rms', legacy_scaling=False,
+                        calibration_frequency=1e3)
+    assert util.rms(wav) == pytest.approx(cal.get_sf(1e3, 80), rel=1e-4)

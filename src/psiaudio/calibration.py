@@ -186,6 +186,82 @@ class BaseCalibration:
         vdb = level - sensitivity + attenuation
         return 10**(vdb/20.0)
 
+    def get_spectrum_sf(self, frequency, power, level, attenuation=0):
+        '''
+        RMS voltage at which a sound with the power spectrum `power` plays at
+        `level` overall.
+
+        `get_sf` gives the RMS for a tone. A broadband sound (e.g., speech) at
+        the same RMS plays at a level that depends on how its power is spread
+        across frequencies where the sensitivity differs (e.g., a speaker
+        10 dB more efficient at 300 Hz than at 1 kHz plays speech, most of
+        whose power is below 1 kHz, about that much louder than a 1 kHz
+        tone). This weights the calibration by the sound's spectrum. With a
+        flat calibration it equals `get_sf`.
+
+        Parameters
+        ----------
+        frequency : array
+            Frequencies (Hz) of `power` (e.g., the band centers from
+            `psiaudio.util.band_power`).
+        power : array
+            Power of the sound at each frequency, in any unit (only the
+            relative power matters). Frequencies without power are ignored.
+        level : float
+            Overall level (in the calibration's unit, e.g., dB SPL).
+        attenuation : float
+            As for `get_sf`.
+        '''
+        power = np.asarray(power, dtype=float)
+        if not (power > 0).any():
+            raise ValueError('The spectrum has no power')
+        # Level of the sound at 1 Vrms
+        level_1v = self.get_spectrum_level(frequency, power / power.sum())
+        return float(10 ** ((level - level_1v + attenuation) / 20))
+
+    def get_spectrum_level(self, frequency, power):
+        '''
+        Level of a sound with the power spectrum `power`.
+
+        The power at each frequency is weighted by the sensitivity there and
+        summed (for a linear system, the squared pressures of the components
+        add). Frequencies outside the calibrated range (e.g., a sound's DC
+        offset or rumble, below nearly any calibration) take the sensitivity
+        at the nearest calibrated one, as `get_sens` refuses them.
+
+        Parameters
+        ----------
+        frequency : array
+            Frequencies (Hz) of `power`.
+        power : array
+            Power (V^2) of the sound at each frequency (e.g., the mean square
+            in a band). Frequencies without power are ignored, so they need
+            not be calibrated.
+
+        Returns
+        -------
+        level : float
+            Level in the calibration's unit (e.g., dB SPL). -inf if there is
+            no power.
+        '''
+        frequency = np.asarray(frequency, dtype=float)
+        power = np.asarray(power, dtype=float)
+        m = power > 0
+        frequency = self.clip_to_calibrated(frequency[m])
+        sens = np.asarray(self.get_sens(frequency), dtype=float)
+        with np.errstate(divide='ignore'):
+            return float(10 * np.log10(np.sum(power[m] * 10 ** (sens / 10))))
+
+    def clip_to_calibrated(self, frequency):
+        '''
+        `frequency` clipped to the calibrated range (unchanged for a
+        calibration that does not vary with frequency).
+        '''
+        cal_frequency = getattr(self, 'frequency', None)
+        if cal_frequency is None:
+            return frequency
+        return np.clip(frequency, np.min(cal_frequency), np.max(cal_frequency))
+
     def get_attenuation(self, frequency, voltage, level):
         return self.get_db(frequency, voltage)-level
 
@@ -532,6 +608,12 @@ class PointCalibration(BaseFrequencyCalibration):
 
     def get_mean_sf(self, flb, fub, level, attenuation=0):
         raise ValueError('Not implemented for PointCalibration')
+
+    def get_spectrum_level(self, frequency, power):
+        raise CalibrationError(
+            'A PointCalibration has no sensitivity between its frequencies '
+            'to weight a spectrum by. Set the level at one of its '
+            'frequencies instead (e.g., with calibration_frequency).')
 
 
 if __name__ == '__main__':

@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 from psiaudio.calibration import (
-    CalibrationNFError, CalibrationTHDError, FlatCalibration,
+    CalibrationError, CalibrationNFError, CalibrationTHDError, FlatCalibration,
     InterpCalibration, PointCalibration,
 )
 
@@ -239,3 +239,71 @@ def test_calibration_rebuilds_from_to_dict(calibration):
     rebuilt = type(calibration)(**calibration.to_dict())
     assert rebuilt.get_level_unit() == calibration.get_level_unit()
     assert rebuilt.get_sf(1e3, 60) == pytest.approx(calibration.get_sf(1e3, 60))
+
+
+################################################################################
+# get_spectrum_sf
+################################################################################
+def test_spectrum_sf_with_flat_calibration_is_get_sf():
+    cal = FlatCalibration.from_spl(94)
+    sf = cal.get_spectrum_sf([100, 1000, 5000], [1, 2, 3], 80)
+    assert sf == pytest.approx(cal.get_sf(1e3, 80))
+
+
+def test_spectrum_sf_of_tone_is_get_sf_at_its_frequency():
+    cal = InterpCalibration.from_spl([100, 1e3, 10e3], [110, 100, 90])
+    # Bands without power are ignored.
+    sf = cal.get_spectrum_sf([300, 1000, 5000], [0, 0, 4], 80)
+    assert sf == pytest.approx(cal.get_sf(5000, 80))
+
+
+def test_spectrum_sf_weights_power():
+    # Half the power where the output is 10 dB more sensitive: the pressure
+    # squared at 1 Vrms is the average of the two bands'.
+    cal = InterpCalibration.from_spl([100, 1e3, 10e3], [110, 100, 100])
+    sf = cal.get_spectrum_sf([100, 2000], [1, 1], 80)
+    sf_100, sf_2k = cal.get_sf(100, 80), cal.get_sf(2000, 80)
+    assert sf == pytest.approx(1 / np.sqrt(0.5 / sf_100 ** 2 +
+                                           0.5 / sf_2k ** 2))
+    # Between the two and above the RMS for the more sensitive band
+    assert sf_100 < sf < sf_2k
+
+
+def test_spectrum_sf_requires_power():
+    cal = FlatCalibration.unity()
+    with pytest.raises(ValueError, match='no power'):
+        cal.get_spectrum_sf([100, 1000], [0, 0], 80)
+
+
+def test_spectrum_sf_does_not_extrapolate():
+    # Calibrated from 500 Hz to 8 kHz. get_sens refuses 35 Hz (where a
+    # sound's DC offset or rumble is), so that band takes the sensitivity at
+    # 500 Hz.
+    cal = InterpCalibration.from_spl([500, 600, 8e3], [110, 100, 100])
+    with pytest.raises(ValueError, match='uncalibrated'):
+        cal.get_sens(35)
+    sf = cal.get_spectrum_sf([35, 1000], [0.001, 0.999], 80)
+    expected = 1 / np.sqrt(0.001 / cal.get_sf(500, 80) ** 2 +
+                           0.999 / cal.get_sf(1e3, 80) ** 2)
+    assert sf == pytest.approx(expected)
+    # The DC band barely changes the level.
+    assert sf == pytest.approx(cal.get_sf(1e3, 80), rel=0.01)
+
+
+def test_spectrum_level():
+    cal = InterpCalibration.from_spl([100, 1e3, 10e3], [110, 100, 90])
+    # A tone of 1 Vrms (power 1 V^2) plays at the calibrated level.
+    assert cal.get_spectrum_level([1e3], [1]) == pytest.approx(100)
+    # Two equal-power components add in power.
+    level = cal.get_spectrum_level([1e3, 1e3], [0.5, 0.5])
+    assert level == pytest.approx(100)
+    # Clipped to the calibrated range
+    assert cal.get_spectrum_level([20e3], [1]) == pytest.approx(90)
+
+
+def test_spectrum_sf_with_point_calibration():
+    # Refused even when every frequency is calibrated: the level is set at
+    # one of its frequencies explicitly instead.
+    cal = PointCalibration([1e3, 2e3], [100, 90], reference='SPL')
+    with pytest.raises(CalibrationError, match='calibration_frequency'):
+        cal.get_spectrum_sf([1e3, 2e3], [1, 1], 80)

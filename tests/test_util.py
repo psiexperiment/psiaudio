@@ -713,3 +713,50 @@ def test_psd_bootstrap_loop_noise_floor_invalid():
     with pytest.raises(ValueError, match='noise_floor'):
         util.psd_bootstrap_loop(x, 1000, n_draw=10, callback=None,
                                 noise_floor='trial')
+
+
+################################################################################
+# band_power
+################################################################################
+def test_band_power_sums_to_sum_of_squares():
+    rng = np.random.default_rng(0)
+    x = rng.normal(size=20000)
+    frequency, power = util.band_power(x, 8000)
+    assert len(frequency) == len(power) == len(util.band_edges(8000)) - 1
+    assert power.sum() == pytest.approx(np.sum(x ** 2))
+    assert np.all(np.diff(frequency) > 0)
+
+
+def test_band_power_finds_tone():
+    fs = 8000
+    t = np.arange(fs) / fs
+    # 1 kHz is on an FFT bin and well inside its band (300 Hz is within a
+    # bin of the edge at 299.7 Hz).
+    frequency, power = util.band_power(np.sin(2 * np.pi * 1e3 * t), fs)
+    edges = util.band_edges(fs)
+    i = np.argmax(power)
+    assert edges[i] <= 1e3 < edges[i + 1]
+    # Nearly all the power is in that band (Hann leakage spills a little).
+    assert power[i] / power.sum() > 0.9
+
+
+def test_band_power_in_blocks_matches_whole():
+    rng = np.random.default_rng(1)
+    x = rng.normal(size=50000)
+    whole = util.band_power(x, 16000)
+    blocks = util.band_power(x, 16000, block_segments=3)
+    np.testing.assert_allclose(blocks[1], whole[1])
+
+
+def test_band_power_short_signal():
+    # Shorter than one segment at the requested resolution.
+    x = np.random.default_rng(2).normal(size=100)
+    frequency, power = util.band_power(x, 8000)
+    assert power.sum() == pytest.approx(np.sum(x ** 2))
+
+
+def test_band_edges():
+    edges = util.band_edges(1000, bands_per_octave=1, f_min=50)
+    np.testing.assert_allclose(edges, [0, 50, 100, 200, 400, 500])
+    # Rate too low for any fractional-octave band.
+    np.testing.assert_allclose(util.band_edges(80, f_min=50), [0, 40])

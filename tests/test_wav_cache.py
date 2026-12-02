@@ -133,6 +133,23 @@ def test_changed_source_is_refused(speech_like):
         wav_cache.load_prepared(filename, fs)
 
 
+def test_source_is_released(speech_like):
+    # Reading the source must not leave it memory-mapped: Windows won't let
+    # a mapped file be overwritten or deleted. (This can only fail on
+    # Windows.)
+    filename, x, fs = speech_like
+    wav_cache.source_info(filename)
+    write_wav(filename, np.r_[x, x], fs)
+
+    _, _, reader = wav_cache._open_source(filename)
+    assert_allclose(reader[:100], np.r_[x, x][:100])
+    reader.close()
+    write_wav(filename, x, fs)
+
+    wav_cache.prepare_wav(filename, fs)
+    filename.unlink()
+
+
 def test_touched_source_with_same_content_is_accepted(speech_like):
     filename, x, fs = speech_like
     info = wav_cache.prepare_wav(filename, fs)
@@ -387,3 +404,125 @@ def test_source_info(tmp_path):
     flac = write_flac(tmp_path / 'a.flac', np.zeros(16000), 8000)
     assert wav_cache.source_info(flac) == {
         'fs': 8000.0, 'n_samples': 16000, 'n_channels': 1, 'duration': 2.0}
+
+
+################################################################################
+# Spectrum (for weighting the calibration)
+################################################################################
+def write_tone(path, frequency, fs=8000, duration=1, amplitude=0.3):
+    t = np.arange(int(fs * duration)) / fs
+    x = (amplitude * np.sin(2 * np.pi * frequency * t)).astype(np.float32)
+    return write_wav(path, x, fs), x, fs
+
+
+def test_prepared_spectrum(speech_like):
+    filename, x, fs = speech_like
+    info = wav_cache.prepare_wav(filename, fs)
+    frequency, power = wav_cache.file_spectrum(info)
+    assert power.sum() == pytest.approx(info['sum_sq'], rel=1e-4)
+    assert len(frequency) == len(power)
+
+
+def test_old_sidecar_gets_spectrum(speech_like):
+    # Sidecars written before the spectrum was saved get it when read, and
+    # keep it.
+    filename, x, fs = speech_like
+    expected = wav_cache.prepare_wav(filename, fs)['spectrum']
+    _, json_path = wav_cache.cache_paths(filename, fs)
+    info = json.loads(json_path.read_text())
+    del info['spectrum']
+    json_path.write_text(json.dumps(info))
+
+    _, loaded = wav_cache.load_prepared(filename, fs)
+    assert_allclose(loaded['spectrum']['power'], expected['power'])
+    assert 'spectrum' in json.loads(json_path.read_text())
+
+
+def test_pooled_spectrum(tmp_path):
+    a, _, fs = write_tone(tmp_path / 'a.wav', 300)
+    b, _, _ = write_tone(tmp_path / 'b.wav', 2000, amplitude=0.1)
+    infos = [wav_cache.prepare_wav(f, fs) for f in (a, b)]
+    frequency, power = wav_cache.pooled_spectrum(infos)
+    assert_allclose(power, np.add(*[wav_cache.file_spectrum(i)[1]
+                                    for i in infos]))
+    other = wav_cache.prepare_wav(a, 16000)
+    with pytest.raises(wav_cache.WavCacheError, match='different bands'):
+        wav_cache.pooled_spectrum([infos[0], other])
+
+
+def tilted_calibration():
+    # 10 dB more sensitive at and below 300 Hz than at and above 1 kHz.
+    return calibration.InterpCalibration.from_spl([100, 300, 1e3, 4e3],
+                                                  [110, 110, 100, 100])
+
+
+def test_prepared_factory_weights_calibration_by_spectrum(tmp_path):
+    filename, x, fs = write_tone(tmp_path / 'tone.wav', 300)
+    wav_cache.prepare_wav(filename, fs)
+    cal = tilted_calibration()
+    level = 80
+
+    factory = stim.PreparedWavFileFactory(fs, filename, level, cal, 'rms')
+    rms = util.rms(factory.get_samples_remaining())
+    # Set at the tone's frequency (to within the leakage of the band
+    # analysis), not 1 kHz, where the output is 10 dB less sensitive.
+    assert rms == pytest.approx(cal.get_sf(300, level), rel=0.02)
+
+    # As before the spectrum was used
+    at_1k = stim.PreparedWavFileFactory(fs, filename, level, cal, 'rms',
+                                        calibration_frequency=1e3)
+    assert util.rms(at_1k.get_samples_remaining()) == \
+        pytest.approx(cal.get_sf(1e3, level), rel=1e-5)
+
+    # Peak-equivalent levels are defined by a tone: still 1 kHz.
+    pe = stim.PreparedWavFileFactory(fs, filename, level, cal, 'pe')
+    assert np.abs(pe.get_samples_remaining()).max() == \
+        pytest.approx(cal.get_sf(1e3, level), rel=1e-5)
+
+
+def test_prepared_factory_spectrum_override(tmp_path):
+    # A corpus spectrum (e.g., from pooled_spectrum) in place of the file's
+    # own, so files keep their level relative to one another.
+    filename, x, fs = write_tone(tmp_path / 'tone.wav', 300)
+    wav_cache.prepare_wav(filename, fs)
+    cal = tilted_calibration()
+    spectrum = (np.array([2000.0]), np.array([1.0]))
+    factory = stim.PreparedWavFileFactory(fs, filename, 80, cal, 'rms',
+                                          spectrum=spectrum)
+    assert util.rms(factory.get_samples_remaining()) == \
+        pytest.approx(cal.get_sf(2000, 80), rel=1e-5)
+    with pytest.raises(ValueError, match='RMS normalization'):
+        stim.PreparedWavFileFactory(fs, filename, 80, cal, 'pe',
+                                    spectrum=spectrum)
+    with pytest.raises(ValueError, match='not both'):
+        stim.PreparedWavFileFactory(fs, filename, 80, cal, 'rms',
+                                    spectrum=spectrum,
+                                    calibration_frequency=1e3)
+
+
+def test_prepared_factory_point_calibration_needs_frequency(tmp_path):
+    # A point calibration has no sensitivity between its frequencies to
+    # weight by the spectrum, so RMS levels need a calibration frequency.
+    filename, x, fs = write_tone(tmp_path / 'tone.wav', 300)
+    wav_cache.prepare_wav(filename, fs)
+    cal = calibration.PointCalibration([1e3], [100], reference='SPL')
+    with pytest.raises(calibration.CalibrationError):
+        stim.PreparedWavFileFactory(fs, filename, 80, cal, 'rms')
+    factory = stim.PreparedWavFileFactory(fs, filename, 80, cal, 'rms',
+                                          calibration_frequency=1e3)
+    assert util.rms(factory.get_samples_remaining()) == \
+        pytest.approx(cal.get_sf(1e3, 80), rel=1e-5)
+
+
+def test_sidecar_written_atomically(speech_like):
+    # No temporary file is left next to the sidecar, whether written by
+    # prepare_wav or when the spectrum is added to an old one.
+    filename, x, fs = speech_like
+    wav_cache.prepare_wav(filename, fs)
+    _, json_path = wav_cache.cache_paths(filename, fs)
+    info = json.loads(json_path.read_text())
+    del info['spectrum']
+    json_path.write_text(json.dumps(info))
+    wav_cache.load_prepared_info(filename, fs)
+    assert 'spectrum' in json.loads(json_path.read_text())
+    assert not list(json_path.parent.glob('*.partial'))

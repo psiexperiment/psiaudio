@@ -1078,13 +1078,8 @@ def fir_noise_level(taps, fs, calibration, fl=0, fh=None):
     freq, h = signal.freqz(taps, worN=n + 1, include_nyquist=True, fs=fs)
     m = (freq >= fl) & (freq <= min(fh, fs / 2))
     freq, h = freq[m], h[m]
-    cal_freq = getattr(calibration, 'frequency', None)
-    if cal_freq is not None:
-        freq = np.clip(freq, np.min(cal_freq), np.max(cal_freq))
-    sens = calibration.get_sens(freq)
     df = fs / 2 / n
-    power = np.sum((2 / fs) * np.abs(h) ** 2 * 10 ** (sens / 10) * df)
-    return 10 * np.log10(power)
+    return calibration.get_spectrum_level(freq, (2 / fs) * np.abs(h) ** 2 * df)
 
 
 def bandlimited_fir_noise(fs, level, fl, fh, duration, ntaps=10001,
@@ -1744,7 +1739,7 @@ def wav_to_float(waveform, legacy_scaling=True):
 
 @fast_cache
 def load_wav(fs, filename, level=None, calibration=None, normalization=None,
-             legacy_scaling=True):
+             legacy_scaling=True, calibration_frequency=None):
     '''
     Load wav file, scale, and resample
 
@@ -1778,6 +1773,16 @@ def load_wav(fs, filename, level=None, calibration=None, normalization=None,
         largest *positive* value, so a waveform whose negative peak is larger
         ends up above the target level. Set to False for the corrected
         scaling.
+    calibration_frequency : {None, float}
+        Frequency (Hz) at which the calibration sets the level. If None, with
+        RMS normalization and without legacy scaling, the calibration is
+        weighted by the file's spectrum instead (see
+        `psiaudio.calibration.BaseCalibration.get_spectrum_sf`), so the file
+        plays at `level` whatever the shape of the calibration. Otherwise
+        (peak-equivalent levels are defined by a tone, and legacy scaling
+        reproduces what earlier versions played) it is 1 kHz. Weighting by
+        the spectrum needs the sensitivity across the calibrated range, so a
+        `PointCalibration` requires one of its frequencies here.
     '''
     log.info('Loading %s', filename)
     file_fs, waveform = wavfile.read(filename, mmap=True)
@@ -1801,7 +1806,14 @@ def load_wav(fs, filename, level=None, calibration=None, normalization=None,
         raise ValueError(f'Unrecognized normalization: {normalization}')
 
     if calibration is not None:
-        sf = calibration.get_sf(1e3, level)
+        if calibration_frequency is None and normalization == 'rms' \
+                and not legacy_scaling:
+            frequency, power = util.band_power(waveform, file_fs)
+            sf = calibration.get_spectrum_sf(frequency, power, level)
+        else:
+            if calibration_frequency is None:
+                calibration_frequency = 1e3
+            sf = calibration.get_sf(calibration_frequency, level)
         waveform *= sf
 
     # Resample if sampling rate does not match
@@ -1815,7 +1827,8 @@ def load_wav(fs, filename, level=None, calibration=None, normalization=None,
 class WavFileFactory(FixedWaveform):
 
     def __init__(self, fs, filename, level=None, calibration=None,
-                 normalization='pe', legacy_scaling=True):
+                 normalization='pe', legacy_scaling=True,
+                 calibration_frequency=None):
         '''
         See `load_wav` for the parameters.
         '''
@@ -1825,19 +1838,22 @@ class WavFileFactory(FixedWaveform):
         self.calibration = calibration
         self.normalization = normalization
         self.legacy_scaling = legacy_scaling
+        self.calibration_frequency = calibration_frequency
         self.reset()
 
     @property
     def waveform(self):
         return load_wav(self.fs, self.filename, self.level, self.calibration,
                         normalization=self.normalization,
-                        legacy_scaling=self.legacy_scaling)
+                        legacy_scaling=self.legacy_scaling,
+                        calibration_frequency=self.calibration_frequency)
 
 
 class WavSequenceFactory(ContinuousWaveform):
 
     def __init__(self, fs, path, level=None, calibration=None, duration=-1,
-                 normalization='pe', legacy_scaling=True):
+                 normalization='pe', legacy_scaling=True,
+                 calibration_frequency=None):
         '''
         Parameters
         ----------
@@ -1870,11 +1886,13 @@ class WavSequenceFactory(ContinuousWaveform):
             matches the target level.
         legacy_scaling : bool
             See `load_wav`.
+        calibration_frequency : {None, float}
+            See `load_wav`.
         '''
-        self.wav_files = wavs_from_path(fs, path, level=level,
-                                        calibration=calibration,
-                                        normalization=normalization,
-                                        legacy_scaling=legacy_scaling)
+        self.wav_files = wavs_from_path(
+            fs, path, level=level, calibration=calibration,
+            normalization=normalization, legacy_scaling=legacy_scaling,
+            calibration_frequency=calibration_frequency)
         self.fs = fs
         self.duration = duration
         self.reset()
@@ -1924,7 +1942,12 @@ class PreparedWavFileFactory(Waveform):
         Level to present the file at. With RMS normalization, dB SPL RMS; with
         `'pe'`, dB peSPL (see `load_wav`). Ignored without a calibration.
     calibration : {None, Calibration}
-        Used to scale the waveform to `level` (at 1 kHz, as `load_wav` does).
+        Used to scale the waveform to `level`. With RMS normalization, the
+        calibration is weighted by the file's spectrum (saved when it was
+        prepared, see `psiaudio.wav_cache`), so the file plays at `level`
+        whatever the shape of the calibration (see
+        `psiaudio.calibration.BaseCalibration.get_spectrum_sf`). Otherwise
+        the calibration at 1 kHz is used (see `calibration_frequency`).
     normalization : {None, 'pe', 'rms', 'rms_active'}
         What is set to `level`: the peak (`'pe'`), the RMS over the whole file
         (`'rms'`) or over its active (non-silent) frames only
@@ -1934,6 +1957,28 @@ class PreparedWavFileFactory(Waveform):
         RMS to normalize by in place of the file's own (e.g., the RMS of the
         whole corpus, see `psiaudio.wav_cache.pooled_rms`, so that files keep
         their level relative to one another). Only for RMS normalization.
+        With the file's own spectrum (the default), each file plays at its
+        level relative to the corpus in dB SPL: `level` + 20 log10(file RMS /
+        `reference_rms`). See `spectrum` for the alternative.
+    calibration_frequency : {None, float}
+        Frequency (Hz) at which the calibration sets the level, in place of
+        weighting it by the spectrum (e.g., 1e3 for the level as versions
+        before the spectrum was used set it). If None, the spectrum is used
+        with RMS normalization and 1 kHz otherwise (peak-equivalent levels
+        are defined by a tone). A `PointCalibration` has no sensitivity
+        between its frequencies to weight by, so with RMS normalization it
+        requires one of its frequencies here.
+    spectrum : {None, tuple of arrays}
+        Power spectrum (frequency, power) to weight the calibration by in
+        place of the file's own (e.g., that of the whole corpus, see
+        `psiaudio.wav_cache.pooled_spectrum`). Only for RMS normalization.
+        With `reference_rms`, a shared spectrum gives every file of the
+        corpus the same gain, so their relative levels in volts are kept and
+        the corpus as a whole plays at `level` exactly, but each file's level
+        in dB SPL then depends on how its spectrum differs from the corpus's
+        where the calibration is not flat. With each file's own spectrum,
+        each file's dB SPL relative to the corpus is right instead, and the
+        corpus as a whole plays at about `level`.
     polarity : {1, -1}
         Polarity of the waveform.
     preload : bool
@@ -1943,7 +1988,7 @@ class PreparedWavFileFactory(Waveform):
 
     def __init__(self, fs, filename, level=None, calibration=None,
                  normalization='rms', reference_rms=None, polarity=1,
-                 preload=False):
+                 preload=False, calibration_frequency=None, spectrum=None):
         from . import wav_cache
         if polarity not in (1, -1):
             raise ValueError(f'Polarity must be 1 or -1. Got {polarity}.')
@@ -1952,6 +1997,12 @@ class PreparedWavFileFactory(Waveform):
         if reference_rms is not None and normalization not in \
                 ('rms', 'rms_active'):
             raise ValueError('reference_rms requires RMS normalization')
+        if spectrum is not None and normalization not in \
+                ('rms', 'rms_active'):
+            raise ValueError('spectrum requires RMS normalization')
+        if spectrum is not None and calibration_frequency is not None:
+            raise ValueError('Give spectrum or calibration_frequency, not '
+                             'both')
 
         self.fs = fs
         self.filename = Path(filename)
@@ -1959,6 +2010,8 @@ class PreparedWavFileFactory(Waveform):
         self.calibration = calibration
         self.normalization = normalization
         self.reference_rms = reference_rms
+        self.calibration_frequency = calibration_frequency
+        self.spectrum = spectrum
         self.polarity = polarity
         self.preload = preload
         self.samples, self.info = wav_cache.load_prepared(filename, fs,
@@ -1978,7 +2031,17 @@ class PreparedWavFileFactory(Waveform):
         #: What the samples are divided by (peak or RMS) before scaling.
         self.reference = reference
 
-        sf = 1 if calibration is None else calibration.get_sf(1e3, level)
+        if calibration is None:
+            sf = 1
+        elif calibration_frequency is None and \
+                normalization in ('rms', 'rms_active'):
+            if spectrum is None:
+                spectrum = wav_cache.file_spectrum(self.info)
+            sf = calibration.get_spectrum_sf(*spectrum, level)
+        else:
+            if calibration_frequency is None:
+                calibration_frequency = 1e3
+            sf = calibration.get_sf(calibration_frequency, level)
         #: Factor the prepared samples are multiplied by as they are played.
         self.scale_factor = polarity * sf / reference
         self.reset()
